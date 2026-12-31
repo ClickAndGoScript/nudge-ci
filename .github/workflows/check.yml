@@ -1,0 +1,178 @@
+# Builds and tests one commit of a private repository on macOS.
+#
+# This repository is public, so its logs are too. Rules of this workflow:
+#   - nothing the private code prints reaches the log: it all goes to a file, and the log only
+#     says which step passed or failed;
+#   - that file leaves the runner encrypted (keys/log.crt); the private key is not on GitHub;
+#   - the token that reads the source is read-only and is not given to any step that runs that
+#     source; the token that writes the status is used only in jobs that run no such code;
+#   - started only by hand or by a program with write access (no pull_request triggers), and the
+#     only input is a commit SHA;
+#   - no summaries, no built programs uploaded; the cache holds public third-party code only.
+name: check
+run-name: check ${{ inputs.sha || github.event.client_payload.sha || 'selftest' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the private repository
+        required: false
+        type: string
+      selftest:
+        description: Try the pipeline itself with stand-in code (reads nothing private)
+        required: false
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ inputs.sha || github.event.client_payload.sha || github.run_id }}
+
+jobs:
+  # Runs no repository code. Checks the input and marks the commit as pending.
+  open:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: private-source
+    outputs:
+      sha: ${{ steps.input.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the input
+        id: input
+        env:
+          SHA: ${{ inputs.sha || github.event.client_payload.sha }}
+          SELFTEST: ${{ inputs.selftest }}
+        run: |
+          if [ "$SELFTEST" = true ]; then SHA=0000000000000000000000000000000000000000; fi
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit SHA"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+      - name: Mark the commit as pending
+        if: ${{ inputs.selftest != true }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.STATUS_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SHA: ${{ steps.input.outputs.sha }}
+        run: bin/status.sh pending "Running"
+
+  build:
+    needs: open
+    runs-on: macos-15
+    timeout-minutes: 120
+    environment: private-source
+    outputs:
+      failed: ${{ steps.seal.outputs.failed }}
+      missing: ${{ steps.fetch.outputs.missing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the source
+        id: fetch
+        env:
+          SOURCE_TOKEN: ${{ inputs.selftest != true && secrets.SOURCE_READ_TOKEN || '' }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ needs.open.outputs.sha }}
+          SELFTEST: ${{ inputs.selftest }}
+        run: bin/fetch.sh
+      - name: Restore third-party dependencies
+        id: cache
+        if: ${{ steps.fetch.outputs.missing == 'false' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/depcache
+          key: ${{ steps.fetch.outputs.cache-key }}
+          restore-keys: ${{ steps.fetch.outputs.cache-prefix }}
+      - name: Prepare
+        id: prepare
+        if: ${{ steps.fetch.outputs.missing == 'false' }}
+        timeout-minutes: 15
+        run: |
+          python3 -I bin/depcache.py unpack
+          bin/step.sh prepare
+      - name: Test
+        id: test
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 45
+        run: bin/step.sh test
+      - name: System test
+        id: system
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 15
+        run: bin/step.sh system
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 45
+        run: bin/step.sh package
+      - name: Start
+        id: start
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bin/step.sh start
+      # Only runs of this repository's main branch write the cache.
+      - name: Collect third-party dependencies
+        id: collect
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        run: python3 -I bin/depcache.py pack
+      - name: Save third-party dependencies
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/depcache
+          key: ${{ steps.fetch.outputs.cache-key }}
+      - name: Encrypt the log
+        id: seal
+        if: ${{ always() }}
+        env:
+          OUTCOMES: >-
+            fetch=${{ steps.fetch.outcome }} prepare=${{ steps.prepare.outcome }}
+            test=${{ steps.test.outcome }} system=${{ steps.system.outcome }}
+            package=${{ steps.package.outcome }} start=${{ steps.start.outcome }}
+            collect=${{ steps.collect.outcome }}
+        run: bin/seal.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: log
+          path: ${{ runner.temp }}/log.cms
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
+
+  # Runs no repository code. Puts the result on the commit.
+  report:
+    needs: [open, build]
+    if: ${{ always() && inputs.selftest != true && needs.open.outputs.sha != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: private-source
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set the status
+        env:
+          GH_TOKEN: ${{ secrets.STATUS_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SHA: ${{ needs.open.outputs.sha }}
+          RESULT: ${{ needs.build.result }}
+          FAILED: ${{ needs.build.outputs.failed }}
+          MISSING: ${{ needs.build.outputs.missing }}
+        run: |
+          case "$RESULT" in
+            success) if [ "$MISSING" = true ]; then bin/status.sh success "Skipped: no macOS checks in this commit"
+                     else bin/status.sh success "Passed"; fi ;;
+            failure) bin/status.sh failure "Failed: ${FAILED:-see the run}" ;;
+            *) bin/status.sh error "Did not finish" ;;
+          esac
