@@ -90,8 +90,11 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/depcache
-          key: ${{ steps.fetch.outputs.cache-key }}
-          restore-keys: ${{ steps.fetch.outputs.cache-prefix }}
+          # Exact only for the cache of a run that built everything; otherwise the newest one.
+          key: ${{ steps.fetch.outputs.cache-key }}-full
+          restore-keys: |
+            ${{ steps.fetch.outputs.cache-key }}-
+            ${{ steps.fetch.outputs.cache-prefix }}
       - name: Prepare
         id: prepare
         if: ${{ steps.fetch.outputs.missing == 'false' }}
@@ -130,7 +133,12 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/depcache
-          key: ${{ steps.fetch.outputs.cache-key }}
+          # A cache entry cannot be rewritten: what a failed run built is saved under its own
+          # name, so that a later run can still add what was missing.
+          key: >-
+            ${{ steps.fetch.outputs.cache-key }}-${{
+            (steps.test.outcome == 'success' && steps.system.outcome == 'success' && steps.package.outcome == 'success')
+            && 'full' || format('partial-{0}-{1}', github.run_id, github.run_attempt) }}
       - name: Encrypt the log
         id: seal
         if: ${{ always() }}
