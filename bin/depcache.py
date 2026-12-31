@@ -46,29 +46,35 @@ def names():
     return packages - own, libraries - own
 
 
-def profiles():
-    """target/<profile> and target/<triple>/<profile>."""
-    for deps in [*TARGET.glob("*/deps"), *TARGET.glob("*/*/deps")]:
-        yield deps.parent
+def third_party(profile, packages, libraries):
+    """The entries of one build profile that belong to registry packages."""
+    library = re.compile(r"^lib(.+)-[0-9a-f]{16}\.(rlib|rmeta|dylib)$")
+    unit = re.compile(r"^(.+)-[0-9a-f]{16}$")
+    for entry in (profile / "build").glob("*"):
+        # Cargo's current layout has a folder per package; the older one, per unit.
+        match = unit.match(entry.name)
+        if entry.name in packages or (match and match[1] in packages):
+            yield entry
+    # The older layout only.
+    for entry in (profile / ".fingerprint").glob("*"):
+        match = unit.match(entry.name)
+        if match and match[1] in packages:
+            yield entry
+    for entry in (profile / "deps").glob("*"):
+        match = library.match(entry.name)
+        if match and match[1] in libraries and entry.is_file():
+            yield entry
 
 
 def pack():
     packages, libraries = names()
     shutil.rmtree(STORE, ignore_errors=True)
-    library = re.compile(r"^lib(.+)-[0-9a-f]{16}\.(rlib|rmeta|dylib)$")
-    unit = re.compile(r"^(.+)-[0-9a-f]{16}$")
     kept = []
-    for profile in profiles():
-        relative = profile.relative_to(TARGET)
-        for entry in (profile / "deps").iterdir():
-            match = library.match(entry.name)
-            if match and match[1] in libraries and entry.is_file():
-                kept.append(relative / "deps" / entry.name)
-        for folder in ("build", ".fingerprint"):
-            for entry in (profile / folder).glob("*"):
-                match = unit.match(entry.name)
-                if match and match[1] in packages:
-                    kept.append(relative / folder / entry.name)
+    # target/<profile> and target/<triple>/<profile>
+    for build in [*TARGET.glob("*/build"), *TARGET.glob("*/*/build")]:
+        if "build" in build.parent.relative_to(TARGET).parts:
+            continue
+        kept += [e.relative_to(TARGET) for e in third_party(build.parent, packages, libraries)]
     for path in kept:
         move(TARGET / path, STORE / "target" / path)
     for part in REGISTRY:

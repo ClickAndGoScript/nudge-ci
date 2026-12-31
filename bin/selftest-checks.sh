@@ -9,6 +9,7 @@ echo "PRIVATE-OUTPUT-MARKER on stderr" >&2
 case "$1" in
     prepare)
         mkdir -p own-crate-marker/src
+        printf '[toolchain]\nchannel = "1.100.1"\nprofile = "minimal"\n' >rust-toolchain.toml
         printf '[workspace]\nmembers = ["own-crate-marker"]\nresolver = "2"\n' >Cargo.toml
         printf '[package]\nname = "own-crate-marker"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nitoa = "=1.0.15"\n' \
             >own-crate-marker/Cargo.toml
